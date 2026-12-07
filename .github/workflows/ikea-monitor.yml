@@ -21,10 +21,9 @@ jobs:
 
       - name: Install Chrome
         run: |
-          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo apt-key add -
-          echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get update
-          sudo apt-get install -y google-chrome-stable
+          sudo apt-get install -y ./google-chrome-stable_current_amd64.deb
 
       - name: Install dependencies
         run: |
@@ -37,4 +36,6 @@ jobs:
           SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
           RECIPIENT_EMAILS: ${{ secrets.RECIPIENT_EMAILS }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          # Optional: Session pooler URI when direct db.*.supabase.co is IPv6-only (common on GitHub Actions).
+          DATABASE_POOLER_URL: ${{ secrets.DATABASE_POOLER_URL }}
         run: python ikea_selenium_db.py
