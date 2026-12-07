@@ -184,6 +184,7 @@ def _prefer_ipv4_supabase(database_url):
     try:
         infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
         if not infos:
+            _log_ipv6_only_hint(host)
             return database_url.strip()
         ipv4 = infos[0][4][0]
         query = dict(parse_qsl(parts.query, keep_blank_values=True))
@@ -192,41 +193,76 @@ def _prefer_ipv4_supabase(database_url):
         out = urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
         logger.info("Using IPv4 hostaddr for Supabase (%s -> %s)", host, ipv4)
         return out
+    except OSError as e:
+        # EAI_* / no A record: direct db.* host is often IPv6-only.
+        logger.warning("Could not resolve Supabase host to IPv4: %s", e)
+        if host and host.lower().startswith("db."):
+            _log_ipv6_only_hint(host)
+        return database_url.strip()
     except Exception as e:
         logger.warning("Could not resolve Supabase host to IPv4, using default DNS: %s", e)
         return database_url.strip()
 
 
+def _log_ipv6_only_hint(host):
+    if not host or not host.lower().startswith("db."):
+        return
+    logger.error(
+        "Host %s has no IPv4 (A) record — common for Supabase direct connections. "
+        "GitHub Actions cannot reach IPv6-only hosts. Fix: (1) In Supabase → Database → "
+        "Connection string, copy the Session pooler URI and set it as GitHub secret "
+        "DATABASE_POOLER_URL, or replace DATABASE_URL with that URI; or (2) enable "
+        "Supabase IPv4 add-on for direct connections.",
+        host,
+    )
+
+
+def _connect_postgres(url):
+    """Apply Supabase URL tweaks and open connection."""
+    url = _ensure_supabase_sslmode(url.strip())
+    url = _prefer_ipv4_supabase(url)
+    return psycopg2.connect(url, connect_timeout=15)
+
+
 def get_database_connection():
     """Get database connection."""
-    try:
-        database_url = os.getenv("DATABASE_URL")
-        if not database_url:
-            logger.warning("No DATABASE_URL found, using file-based storage")
-            return None
-
-        database_url = _ensure_supabase_sslmode(database_url)
-        database_url = _prefer_ipv4_supabase(database_url)
-        conn = psycopg2.connect(database_url)
-        return conn
-    except Exception as e:
-        err = str(e).lower()
-        logger.error("Database connection failed: %s", e)
-        if "network is unreachable" in err and "2600:" in str(e):
-            logger.error(
-                "IPv6 route failed (common on GitHub Actions). "
-                "Pull latest ikea_selenium_db.py (forces IPv4 hostaddr for Supabase), "
-                "or enable Supabase IPv4 add-on / use Session pooler hostname."
-            )
-        if "tenant or user not found" in err or "pooler.supabase.com" in err:
-            logger.error(
-                "Supabase pooler auth failed. Fix DATABASE_URL in GitHub secrets: "
-                "use Project Settings → Database → Connection string. "
-                "For Transaction pooler (port 6543), username must be postgres.<project-ref>, "
-                "not plain postgres. Or switch to the Direct connection URI (port 5432), "
-                "which often works better from CI."
-            )
+    primary = (os.getenv("DATABASE_URL") or "").strip()
+    pooler = (os.getenv("DATABASE_POOLER_URL") or "").strip()
+    candidates = []
+    if primary:
+        candidates.append(("DATABASE_URL", primary))
+    if pooler:
+        candidates.append(("DATABASE_POOLER_URL", pooler))
+    if not candidates:
+        logger.warning("No DATABASE_URL found, using file-based storage")
         return None
+
+    last_error = None
+    for name, raw in candidates:
+        try:
+            conn = _connect_postgres(raw)
+            if name != "DATABASE_URL" or len(candidates) > 1:
+                logger.info("Connected via %s", name)
+            return conn
+        except Exception as e:
+            last_error = e
+            logger.warning("%s connection attempt failed: %s", name, e)
+
+    if last_error is not None:
+        err = str(last_error).lower()
+        logger.error("Database connection failed (all URLs exhausted): %s", last_error)
+        if "network is unreachable" in err:
+            logger.error(
+                "No usable network path to Postgres (often IPv6 from GitHub Actions). "
+                "Use Session pooler URI as DATABASE_POOLER_URL or replace DATABASE_URL; "
+                "or enable Supabase IPv4 add-on."
+            )
+        if "tenant or user not found" in err:
+            logger.error(
+                "Supabase pooler auth failed: username must be postgres.<project-ref> "
+                "for transaction pooler (port 6543). Copy the exact URI from the dashboard."
+            )
+    return None
 
 def init_database():
     """Initialize database table."""
